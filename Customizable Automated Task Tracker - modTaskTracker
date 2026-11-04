@@ -1105,7 +1105,7 @@ Public Sub HandleActionableEdit(ByVal sh As Worksheet, ByVal Target As Range)
 
     ClearValidationIfColumnInsert sh, Target, headerRow
 
-    If sheetName <> TASK_LIST_SHEET And sheetName <> PARKED_SHEET Then Exit Sub
+    If sheetName <> TASK_LIST_SHEET And sheetName <> PARKED_SHEET And sheetName <> DONE_SHEET Then Exit Sub
 
     Dim cols As Object: Set cols = GetColumnMap(sh, headerRow)
     Dim taskNameCol As Long, progressCol As Long, deadlineCol As Long
@@ -1140,7 +1140,9 @@ Public Sub HandleActionableEdit(ByVal sh As Worksheet, ByVal Target As Range)
     For i = numRows - 1 To 0 Step -1
         r = startRow + i
         If r > headerRow Then
-            If touchesTaskName And taskAddedC > 0 Then
+            ' Done is excluded here on purpose - fixing a typo in a completed task's name
+            ' shouldn't reset when it was originally added.
+            If touchesTaskName And taskAddedC > 0 And sheetName <> DONE_SHEET Then
                 Dim nameValue As Variant
                 nameValue = sh.Cells(r, taskNameCol).value
                 If nameValue <> "" Then sh.Cells(r, taskAddedC).value = Now
@@ -1218,6 +1220,10 @@ Private Sub HandleProgressChange(ByVal sh As Worksheet, ByVal row As Long, ByVal
         sh.Cells(row, completedCol).value = Now
     ElseIf normalizedValue = NormalizeHeader(STATUS_PENDING) And startedCol > 0 Then
         sh.Cells(row, startedCol).value = Now
+    ElseIf normalizedValue = NormalizeHeader(STATUS_READY) And completedCol > 0 Then
+        ' Recovering a task back to active clears any old completion date it was stamped with,
+        ' so it doesn't look already finished the moment it lands back on Task List.
+        sh.Cells(row, completedCol).value = ""
     End If
 
     Dim targetSheetName As String
@@ -1234,7 +1240,13 @@ Private Sub HandleProgressChange(ByVal sh As Worksheet, ByVal row As Long, ByVal
         Exit Sub
     End If
 
+    ' Capped at whichever sheet is narrower - Done can have extra reporting-only columns (Start
+    ' Week, Met Deadline?) past what Task List has, and those shouldn't carry over when a task
+    ' comes back from Done. Moving onto Done, which only ever has equal or more columns than the
+    ' source, this is a no-op and copies the full row as before.
     Dim lastCol As Long: lastCol = LastColInRow(sh, HeaderRowFor(sh.name))
+    Dim destLastCol As Long: destLastCol = LastColInRow(targetSheet, HeaderRowFor(targetSheet.name))
+    If destLastCol < lastCol Then lastCol = destLastCol
     Dim targetRow As Long: targetRow = TargetAppendRow(targetSheet)
 
     sh.Rows(row).Resize(1, lastCol).Copy targetSheet.Cells(targetRow, 1)
@@ -1639,6 +1651,7 @@ Public Sub AddTaskBundle(ByVal projectName As String)
 
     Dim daysToCompleteCol As Long: daysToCompleteCol = GetCol(bundleCols, COL_DAYS_TO_COMPLETE)
     Dim taskAddedCol As Long: taskAddedCol = GetCol(taskListCols, COL_TASK_ADDED)
+    Dim taskNameColOnTaskList As Long: taskNameColOnTaskList = GetCol(taskListCols, COL_TASK_NAME)
     Dim deadlineColOnTaskList As Long: deadlineColOnTaskList = GetCol(taskListCols, COL_DEADLINE)
     Dim linkColOnBundles As Long: linkColOnBundles = GetCol(bundleCols, COL_LINK)
     Dim linkColOnTaskList As Long: linkColOnTaskList = GetCol(taskListCols, COL_LINK)
@@ -1646,7 +1659,31 @@ Public Sub AddTaskBundle(ByVal projectName As String)
     Dim nowFormatted As Date: nowFormatted = Now
     Dim normalizedProject As String: normalizedProject = NormalizeHeader(projectName)
 
+    ' Confirm there's actually something to add before asking for a suffix - no point prompting
+    ' for a bundle that turns out to be empty.
+    Dim hasMatch As Boolean, checkRow As Long
+    For checkRow = OTHER_SHEETS_HEADER_ROW + 1 To lastRow
+        If NormalizeHeader(bundlesSheet.Cells(checkRow, projectCol).value) = normalizedProject Then
+            hasMatch = True
+            Exit For
+        End If
+    Next checkRow
+    If Not hasMatch Then
+        MsgBox "No tasks found with a """ & COL_BUNDLE_PROJECT & """ of """ & projectName & """ on """ & TASK_BUNDLES_SHEET & """.", vbExclamation
+        Exit Sub
+    End If
+
+    ' Most bundles are the same checklist applied to something specific - a new hire's name, an
+    ' event, a client - so this detail gets appended to every task name in the bundle rather than
+    ' retyped into each one by hand. Cancel aborts the whole add; OK with nothing typed just means
+    ' no suffix, same as before this existed.
+    Dim suffixInput As Variant
+    suffixInput = Application.InputBox("Add a detail to append to each task name in this bundle (e.g. a name, event, or client) - leave blank for none.", "Add Task Bundle", Type:=2)
+    If VarType(suffixInput) = vbBoolean Then Exit Sub
+    Dim suffix As String: suffix = Trim$(CStr(suffixInput))
+
     Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
     Application.EnableEvents = False
     On Error GoTo BundleCleanup
 
@@ -1664,6 +1701,12 @@ Public Sub AddTaskBundle(ByVal projectName As String)
                         taskListSheet.Cells(targetRow, fieldCol).value = bundlesSheet.Cells(r, bundleCols.Item(f)).value
                     End If
                 Next f
+                If suffix <> "" And taskNameColOnTaskList > 0 Then
+                    Dim currentName As Variant: currentName = taskListSheet.Cells(targetRow, taskNameColOnTaskList).value
+                    If currentName <> "" Then
+                        taskListSheet.Cells(targetRow, taskNameColOnTaskList).value = CStr(currentName) & " " & suffix
+                    End If
+                End If
                 If taskAddedCol > 0 Then taskListSheet.Cells(targetRow, taskAddedCol).value = nowFormatted
                 If daysToCompleteCol > 0 And deadlineColOnTaskList > 0 Then
                     Dim daysToComplete As Variant: daysToComplete = bundlesSheet.Cells(r, daysToCompleteCol).value
@@ -1674,11 +1717,14 @@ Public Sub AddTaskBundle(ByVal projectName As String)
                     End If
                 End If
                 If linkColOnBundles > 0 And linkColOnTaskList > 0 Then
-                    ' Copies the hyperlink without carrying over Task Bundles' border
-                    ' formatting onto Task List.
-                    bundlesSheet.Cells(r, linkColOnBundles).Copy
-                    taskListSheet.Cells(targetRow, linkColOnTaskList).PasteSpecial Paste:=xlPasteAllExceptBorders
-                    Application.CutCopyMode = False
+                    Dim sourceLinkCell As Range: Set sourceLinkCell = bundlesSheet.Cells(r, linkColOnBundles)
+                    Dim destLinkCell As Range: Set destLinkCell = taskListSheet.Cells(targetRow, linkColOnTaskList)
+                    If sourceLinkCell.Hyperlinks.Count > 0 Then
+                        Dim srcLink As Hyperlink: Set srcLink = sourceLinkCell.Hyperlinks(1)
+                        taskListSheet.Hyperlinks.Add Anchor:=destLinkCell, Address:=srcLink.Address, SubAddress:=srcLink.SubAddress, TextToDisplay:=srcLink.TextToDisplay
+                    Else
+                        destLinkCell.value = sourceLinkCell.value
+                    End If
                 End If
                 addedCount = addedCount + 1
             End If
@@ -1687,6 +1733,7 @@ Public Sub AddTaskBundle(ByVal projectName As String)
 
 BundleCleanup:
     Application.EnableEvents = True
+    Application.Calculation = xlCalculationAutomatic
     Application.ScreenUpdating = True
 
     If Err.Number <> 0 Then
